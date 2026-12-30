@@ -74,6 +74,7 @@ class AgyMcpTest(AgyFixture, unittest.IsolatedAsyncioTestCase):
             self.assertNotEqual(child["job_id"], aid)
             repeated = await self.call(a, "agy_follow_up", error=True, **follow)
             self.assertEqual(repeated["error"], "parent_already_used")
+            self.assertIn("parent_id", repeated["hint"])
             result = await self.call(a, "agy_result", job_id=child["job_id"], wait=5)
             self.assertEqual((result["conversation_id"], result["response"]), (ra["conversation_id"], "A2"))
             for ident in (aid, child["job_id"]):
@@ -191,6 +192,20 @@ class AgyMcpTest(AgyFixture, unittest.IsolatedAsyncioTestCase):
             await self.call(b, "agy_list", limit=101, error=True)
             await self.call(b, "agy_list", before="--help", error=True)
 
+    async def test_cancel_with_many_waiters(self):
+        # A one-CPU interpreter has five default executor threads.
+        self.config["args"] = ["-X", "cpu_count=1", *self.config["args"]]
+        async with self.connect(self.session, "hang") as client:
+            job = await self.call(client, "agy_submit", prompt="wait", timeout=8)
+            jid = job["job_id"]
+            waits = [asyncio.create_task(self.call(client, "agy_result", job_id=jid,
+                                                   until_done=True, error=True)) for _ in range(8)]
+            await asyncio.sleep(.5)
+            stopped = await self.call(client, "agy_cancel", job_id=jid)
+            results = await asyncio.gather(*waits)
+            self.assertEqual(stopped["status"], "cancelled")
+            self.assertEqual({r["status"] for r in results}, {"cancelled"})
+
     async def test_validation_and_permissions(self):
         async with self.connect("") as client:
             reason = await self.call(client, "agy_submit", prompt="never", error=True)
@@ -203,6 +218,8 @@ class AgyMcpTest(AgyFixture, unittest.IsolatedAsyncioTestCase):
             job = await self.call(client, "agy_submit", prompt="restricted")
             result = await self.call(client, "agy_result", job_id=job["job_id"], wait=5, error=True)
             self.assertEqual(result["status"], "blocked")
+            self.assertEqual(result["error"], "permission_denied")
+            self.assertIn("permissions", result["hint"])
             self.assertIsNone(result["response"])
 
 

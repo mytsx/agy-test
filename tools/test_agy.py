@@ -53,7 +53,19 @@ def update(i, state, tool='run_command', cmd='PRIVATE', output=''):
     step = dict(conversation_id=cid, step_type='tool', step_index=i, state=state,
                 tool_name=tool, tool_info=info, text_delta='PRIVATE')
     print(json.dumps(dict(event='step_update',step_update=step)),flush=True)
-if case == 'live':
+if case in ('no_index', 'unindexed_retry', 'different_command'):
+    index = 2 if case == 'different_command' else None
+    update(index, 'ERROR', cmd='a')
+    if case == 'no_index':
+        update(index, 'ERROR', cmd='b')
+    update(index, 'DONE', cmd='b' if index else 'a')
+elif case == 'browser_error':
+    import sqlite3
+    job = os.environ['AGY_TEST_JOB_ID']
+    with sqlite3.connect('.agy-test/jobs.sqlite3') as db:
+        db.execute("INSERT INTO steps(job_id,seq,detail,issue) VALUES(?,1,?,'browser_error')",
+                   (job, json.dumps(dict(type='browser',action='scenario',state='ERROR'))))
+elif case == 'live':
     update(3,'ACTIVE')
     update(3,'ACTIVE')
     time.sleep(1.1)
@@ -79,6 +91,14 @@ result = dict(conversation_id='other' if case=='wrong_result' else cid,
 if case in ('denied','recovered_denied'):
     result['denied_actions']=[{'action':'command'}]
 print(json.dumps(dict(event='result',result=result)))
+if case=='late_exit':
+    import sqlite3
+    sys.stdout.flush()
+    os.close(1)
+    with sqlite3.connect('.agy-test/jobs.sqlite3') as db:
+        deadline, = db.execute('SELECT deadline FROM jobs WHERE job_id=?', (os.environ['AGY_TEST_JOB_ID'],)).fetchone()
+    time.sleep(max(0, deadline + .05 - time.time()))
+    os._exit(0)
 if case=='duplicate':
     print(json.dumps(dict(event='result',result=result)))
 sys.exit(1 if case=='exit' else 0)
@@ -179,6 +199,21 @@ class AgyTest(AgyFixture, unittest.TestCase):
         bad = self.call("submit", prompt="test", case="wrong_step")
         self.result(bad, (1,))
         self.assertEqual(self.call("progress", bad["job_id"])["steps"], [])
+
+    def test_independent_errors_cannot_report_pass(self):
+        for case in ('no_index', 'different_command', 'browser_error'):
+            with self.subTest(case=case):
+                job = self.call("submit", prompt="PASS", case=case)
+                result = self.result(job, (0, 1))
+                self.assertEqual((result["error"], result["verdict"]), ("step_failed", "BLOCKED"))
+                self.assertEqual(result["step_errors"], 2 if case == "no_index" else 1)
+        recovered = self.result(self.call("submit", prompt="PASS", case="unindexed_retry"))
+        self.assertEqual(recovered["verdict"], "PASS")
+
+    def test_exit_after_deadline(self):
+        job = self.call("submit", "--timeout", "1", prompt="PASS", case="late_exit")
+        result = self.result(job, (0, 1))
+        self.assertEqual((result["status"], result["error"]), ("timeout", "deadline_exceeded"))
 
     def test_progress_paging(self):
         job = self.call("submit", prompt="test", case="pages")

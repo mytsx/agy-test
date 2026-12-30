@@ -1,6 +1,7 @@
 """Exercise completion reminders using only synthetic hook events and a private job store."""
 
 import json
+import os
 from pathlib import Path
 import re
 import runpy
@@ -102,6 +103,23 @@ class NotifyTest(unittest.TestCase):
         self.db.execute("UPDATE jobs SET status='starting',deadline=0,conversation_id=NULL")
         self.assertIn("worker_lost", self.invoke().stderr)
         self.assertEqual(self.db.execute("SELECT status FROM jobs").fetchone()[0], "starting")
+
+    @unittest.skipUnless(os.environ.get("AGY_LONG_TEST") == "1", "Requires an 11-second lock")
+    def test_notification_after_temporary_lock(self):
+        self.db.execute("UPDATE jobs SET status='running'")
+        self.db.execute("BEGIN EXCLUSIVE")
+        with subprocess.Popen([sys.executable, "-IB", "tools/agy-notify.py", "claude"], cwd=self.root,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as p:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                p.communicate(json.dumps(self.event), timeout=11)
+            self.db.execute("UPDATE jobs SET status='completed'")
+            self.db.commit()
+            out, err = p.communicate(timeout=4)
+        self.assertEqual((p.returncode, out), (2, ""))
+        self.assertIn("completed", err)
+        self.assertIn(self.jid, err)
+        self.assertIn(self.cid, err)
+        self.assertNotIn("SECRET", err)
 
     def test_hook_examples(self):
         for client, mode in (("claude", "asyncRewake"), ("codex", "async")):

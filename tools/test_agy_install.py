@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -14,6 +15,7 @@ import venv
 SPEC = importlib.util.spec_from_file_location("installer", Path(__file__).with_name("agy-install.py"))
 installer = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(installer)
+verify_runtime = installer.verify_runtime
 
 
 class InstallerTest(unittest.TestCase):
@@ -33,6 +35,7 @@ class InstallerTest(unittest.TestCase):
         self.enterContext(patch("builtins.print"))
         self.deps = self.enterContext(patch.object(installer, "dependencies",
                                      side_effect=lambda env, fresh: venv.EnvBuilder(with_pip=False).create(env)))
+        self.runtime = self.enterContext(patch.object(installer, "verify_runtime"))
 
     def test_install_update_preserves_other_servers_and_local_files(self):
         cfg = self.target / ".codex/config.toml"
@@ -119,6 +122,61 @@ class InstallerTest(unittest.TestCase):
         self.assertFalse((self.target / ".mcp.json").exists())
         self.assertFalse((self.target / "tools").exists())
         self.assertFalse((self.target / ".agy-test/venv").exists())
+
+    def test_partial_install_restores_config_and_allows_retry(self):
+        config = self.target / ".mcp.json"
+        config.write_text('{"other": 1}')
+        config.chmod(0o640)
+        replace = os.replace
+
+        def fail_late(src, dst):
+            if dst == self.target / ".gitignore":
+                raise PermissionError("read-only")
+            replace(src, dst)
+
+        with patch.object(os, "replace", side_effect=fail_late), self.assertRaises(PermissionError):
+            installer.install(self.target, "both")
+        self.assertEqual(config.read_text(), '{"other": 1}')
+        self.assertEqual(config.stat().st_mode & 0o777, 0o640)
+        self.assertEqual([p for p in self.target.rglob("*") if p.is_file()], [config])
+        installer.install(self.target, "both")
+        self.assertTrue((self.target / ".agy-test/install.json").exists())
+
+    def test_interrupted_update_preserves_concurrent_edits(self):
+        installer.install(self.target, "both")
+        manifest = self.target / ".agy-test/install.json"
+        before = manifest.read_bytes()
+        for name in ("agy-test.py", "agy-mcp.py"):
+            (self.source / "tools" / name).write_text("updated")
+        runner = self.target / "tools/agy-test.py"
+        runner.chmod(0o750)
+        server = self.target / "tools/agy-mcp.py"
+        replace = os.replace
+
+        def interrupt(src, dst):
+            if dst == manifest:
+                server.write_text("edited locally")
+                raise OSError("write failed")
+            replace(src, dst)
+
+        with patch.object(os, "replace", side_effect=interrupt), self.assertRaises(OSError):
+            installer.install(self.target, "both")
+        self.assertEqual(runner.read_text(), "agy-test.py")
+        self.assertEqual(runner.stat().st_mode & 0o777, 0o750)
+        self.assertEqual(server.read_text(), "edited locally")
+        self.assertEqual(manifest.read_bytes(), before)
+
+    def test_managed_runtime_is_checked_even_with_unchanged_requirements(self):
+        installer.install(self.target, "both")
+        self.runtime.side_effect = verify_runtime
+        (self.source / "tools/agy-test.py").write_text("updated")
+        for code, version in ((1, ""), (0, "0.0.1")):
+            probe = subprocess.CompletedProcess([], code, stdout=version)
+            with patch.object(subprocess, "run", return_value=probe) as run, self.assertRaises(ValueError):
+                installer.install(self.target, "both")
+            self.assertEqual(run.call_args.args[0][0], self.target / installer.PYTHON)
+        self.deps.assert_called_once()
+        self.assertEqual((self.target / "tools/agy-test.py").read_text(), "agy-test.py")
 
 
 if __name__ == "__main__":

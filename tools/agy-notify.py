@@ -77,7 +77,7 @@ def wait_for_job(client, event):
     if DB.is_symlink() or DB.parent.is_symlink() or DB.parent.stat().st_mode & 0o077:
         return
 
-    with closing(sqlite3.connect(DB.as_uri() + "?mode=ro", uri=True, timeout=10)) as db:
+    with closing(sqlite3.connect(DB.as_uri() + "?mode=ro", uri=True, timeout=30)) as db:
         while True:
             row = db.execute("""SELECT session,conversation_id,status,deadline FROM jobs
                                 WHERE job_id=? AND agent=? AND parent_id IS ?""",

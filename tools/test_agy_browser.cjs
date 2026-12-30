@@ -53,3 +53,37 @@ test('Chromium waits for delayed controls and writes masked PNGs without overwri
     assert.ok(opened.isClosed());
   }
 });
+
+test('a caught browser failure is recorded only on its own job', async t => {
+  const { DatabaseSync } = require('node:sqlite');
+  const { copyFileSync, mkdirSync } = require('node:fs');
+  const dir = mkdtempSync(join(__dirname, '../tmp-agy-step-'));
+  t.after(() => {
+    delete process.env.AGY_TEST_JOB_ID;
+    rmSync(dir, { recursive: true });
+  });
+  mkdirSync(join(dir, '.agy-test'));
+  mkdirSync(join(dir, 'tools'));
+  const helper = join(dir, 'tools/agy-browser.cjs');
+  copyFileSync(join(__dirname, 'agy-browser.cjs'), helper);
+  const db = new DatabaseSync(join(dir, '.agy-test/jobs.sqlite3'));
+  try {
+    db.exec(`CREATE TABLE jobs(job_id, status);
+      INSERT INTO jobs VALUES ('a','running'), ('b','running');
+      CREATE TABLE steps(job_id, seq, detail, issue);`);
+    process.env.AGY_TEST_JOB_ID = 'b';
+    await assert.rejects(require(helper).withBrowser(async () => {
+      throw new Error('private value');
+    }), /private value/);
+    t.mock.method(require('playwright').chromium, 'launch', async () => {
+      throw new Error('launch failed');
+    });
+    await assert.rejects(require(helper).withBrowser(async () => {}), /launch failed/);
+    const rows = db.prepare('SELECT * FROM steps ORDER BY seq').all();
+    const failed = [['b', null], ['b', 'browser_error']];
+    assert.deepEqual(rows.map(r => [r.job_id, r.issue]), [...failed, ...failed]);
+    assert.ok(!JSON.stringify(rows).includes('private value'));
+  } finally {
+    db.close();
+  }
+});

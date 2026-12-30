@@ -2,6 +2,7 @@
 """Install or update agy-test in one trusted project. Never modifies global settings."""
 
 import argparse
+from contextlib import ExitStack
 from hashlib import sha256
 import json
 import os
@@ -69,6 +70,47 @@ def dependencies(env, fresh):
                     "-r", SOURCE / "requirements.txt"], check=True, cwd=SOURCE)
 
 
+def verify_runtime(python, requirements):
+    # Even an unchanged manifest can point to a broken interpreter or an old MCP.
+    probe = "import runpy; from importlib.metadata import version; runpy.run_path('tools/agy-mcp.py'); print(version('mcp'))"
+    result = subprocess.run([python, "-IB", "-c", probe], cwd=SOURCE, capture_output=True, text=True)
+    if result.returncode or "mcp==" + result.stdout.strip() not in requirements.decode().splitlines():
+        raise ValueError(f"Cannot load the required MCP server with {python}. Check .agy-test/venv.")
+
+
+def write_changes(project, changes):
+    def restore(dest, backup, written, mode):
+        checked(project, dest.relative_to(project))
+        if not dest.is_file() or dest.read_bytes() != written or dest.stat().st_mode & 0o777 != mode:
+            return  # Preserve edits made after our replacement.
+        if backup.exists():
+            os.replace(backup, dest)
+        else:
+            dest.unlink()
+
+    # Keep backups on the destination filesystem until the manifest is committed.
+    with ExitStack() as temps, ExitStack() as undo:
+        for dest, (previous, data) in changes.items():
+            if previous == data:
+                continue
+            checked(project, dest.relative_to(project))
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp = Path(temps.enter_context(tempfile.TemporaryDirectory(dir=dest.parent)))
+            backup, update = tmp / "previous", tmp / "update"
+            mode = 0o700 if dest.name == "agy-test.py" else 0o600
+            if previous is not None:
+                mode = dest.stat().st_mode & 0o777
+                backup.write_bytes(previous)
+                backup.chmod(mode)
+            update.write_bytes(data)
+            update.chmod(mode)
+            if (dest.read_bytes() if dest.exists() else None) != previous:
+                raise ValueError(f"File changed during installation: {dest}")
+            os.replace(update, dest)
+            undo.callback(restore, dest, backup, data, mode)
+        undo.pop_all()
+
+
 def install(project, client):
     if project.is_symlink() or not project.is_dir():
         raise ValueError("Choose an existing project directory, not a symlink")
@@ -121,13 +163,15 @@ def install(project, client):
             raise ValueError("Unmanaged or incomplete .agy-test/venv")
         if any(p.is_symlink() and not p.resolve().is_relative_to(env) for p in env.rglob("*")):
             raise ValueError("External symlink in .agy-test/venv")
-    version = sha256(checked(SOURCE, "requirements.txt").read_bytes()).hexdigest()
+    requirements = checked(SOURCE, "requirements.txt").read_bytes()
+    version = sha256(requirements).hexdigest()
     store.mkdir(mode=0o700, exist_ok=True)
     if fresh:
         env.mkdir(mode=0o700)
     try:
         if fresh or version != state["requirements"]:
             dependencies(env, fresh)
+        verify_runtime(python, requirements)
         state["requirements"] = version
         changes[manifest] = (original_state, (json.dumps(state, indent=2) + "\n").encode())
 
@@ -136,22 +180,11 @@ def install(project, client):
             checked(project, dest.relative_to(project))
             if (dest.read_bytes() if dest.exists() else None) != previous:
                 raise ValueError(f"File changed during installation: {dest}")
+        write_changes(project, changes)
     except BaseException:
         if fresh:
             shutil.rmtree(env, ignore_errors=True)
         raise
-    for dest, (previous, data) in changes.items():
-        if previous == data:
-            continue
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(dir=dest.parent, delete_on_close=False) as tmp:
-            tmp.write(data)
-            tmp.close()
-            if previous is not None:
-                os.chmod(tmp.name, dest.stat().st_mode & 0o777)
-            elif dest.name == "agy-test.py":
-                os.chmod(tmp.name, 0o700)
-            os.replace(tmp.name, dest)
     if project == SOURCE:
         print("Activate the environment first with . .agy-test/venv/bin/activate")
     print(f"Start a new client in {project}. Review the agy server before trusting it.")

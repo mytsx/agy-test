@@ -1,6 +1,6 @@
 # agy-test usage guide
 
-[Quick start](../README.md#quick-start) · [Project rules](#custom-workflows) · [MCP tools](#mcp-tools) · [Notifications](#completion-notifications) · [Terminal](#terminal) · [Browser tests](#browser-tests) · [Offline checks](#offline-checks)
+[Quick start](../README.md#quick-start) · [Project rules](#custom-workflows) · [MCP tools](#mcp-tools) · [Notifications](#completion-notifications) · [Troubleshooting](#troubleshooting) · [Terminal](#terminal) · [Browser tests](#browser-tests) · [Offline checks](#offline-checks)
 
 ## Existing projects
 
@@ -81,7 +81,7 @@ Only the worker that started the job signals its Antigravity process group. If c
 
 ## Completion notifications
 
-Reminders are opt-in. Review [the script](../tools/agy-notify.py) and merge the matching `PostToolUse` entry below into the target project's existing hooks. Keep other entries intact. Use the server name `agy`, start from the project root and keep the client open.
+Reminders are opt-in. Review [the script](../tools/agy-notify.py) and add the matching `PostToolUse` entry once to the target project's hooks. Duplicate entries can send duplicate reminders. Keep other entries intact. Use the server name `agy`, start from the project root and keep the client open.
 
 | Client | Example and destination | Delivery |
 | --- | --- | --- |
@@ -98,6 +98,20 @@ Continue other work. When reminded, get the result of that same job.
 For an optional desktop alert, append ` --desktop` to the hook command after `claude` or `codex`. The alert shows a short job ID and state only. Delivery depends on the OS notification settings and the availability of macOS `osascript` or Linux `/usr/bin/notify-send`.
 
 If a hook is unavailable, use `agy_result(until_done=true)` with the same agent and job ID. Avoid submitting a second job.
+
+## Troubleshooting
+
+Use the stable `error` code in scripts. Some errors include a `hint` with the next step. Check `agy_result` for the final answer even if a reminder never arrives.
+
+| Symptom | What to check |
+| --- | --- |
+| Installation failed | Check the reported file or interpreter. The installer tries to restore files it replaced and preserves later edits. Package changes inside a pre-existing virtual environment can remain. Review any conflicts before rerunning. |
+| `agy_unavailable` or `agy_start_failed` | Check `agy --help`, the CLI login and the executable path seen by the MCP client. |
+| `job_not_found` | Use the original client session, connection, agent and full job ID. Run `agy_list` there. A new connection can have an empty history. |
+| `parent_already_used` | Find the existing follow-up by `parent_id` in `agy_list`. Continue from the latest completed job. |
+| `step_failed` | Review `agy_progress` for a command or browser error. The browser helper cannot link separate attempts. A browser error blocks a passing verdict for that job, even if a later run succeeds. Check for side effects before starting a separate test. |
+| `deadline_exceeded` or `worker_lost` | Check for side effects before attempting the task again. Increasing the polling wait cannot extend a job deadline. |
+| Missing reminder | Check hook trust, `notify=true` and the original client session. A closed session or a database lock lasting over 30 seconds can prevent delivery. Fetch the same job without resubmitting. |
 
 ## Terminal
 

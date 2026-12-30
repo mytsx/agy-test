@@ -7,18 +7,20 @@ function reportStep(action, state) {
   const { DatabaseSync } = require('node:sqlite');
   const db = new DatabaseSync(join(__dirname, '../.agy-test/jobs.sqlite3'), { timeout: 5000 });
   try {
-    db.prepare(`INSERT INTO steps(job_id, seq, detail)
-      SELECT job_id, (SELECT coalesce(max(seq),0)+1 FROM steps WHERE job_id=?), ?
-      FROM jobs WHERE job_id=? AND status='running'`).run(job, JSON.stringify({ type: 'browser', action, state }), job);
+    db.prepare(`INSERT INTO steps(job_id, seq, detail, issue)
+      SELECT job_id, (SELECT coalesce(max(seq),0)+1 FROM steps WHERE job_id=?), ?, ?
+      FROM jobs WHERE job_id=? AND status='running'`).run(
+      job, JSON.stringify({ type: 'browser', action, state }), state === 'ERROR' ? 'browser_error' : null, job);
   } finally {
     db.close();
   }
 }
 
 async function withBrowser(scenario, { viewport = { width: 2880, height: 1800 } } = {}) {
-  const browser = await require('playwright').chromium.launch();
+  let browser;
   try {
     reportStep('scenario', 'ACTIVE');
+    browser = await require('playwright').chromium.launch();
     const page = await browser.newPage({ viewport });
     const result = await scenario(page);
     reportStep('scenario', 'DONE');
@@ -27,7 +29,7 @@ async function withBrowser(scenario, { viewport = { width: 2880, height: 1800 } 
     reportStep('scenario', 'ERROR');
     throw error;
   } finally {
-    await browser.close();
+    await browser?.close();
   }
 }
 

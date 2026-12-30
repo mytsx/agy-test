@@ -22,6 +22,17 @@ AGY = Path(os.environ.get("AGY_BIN") or shutil.which("agy") or Path.home() / ".l
 SESSION = os.environ.get("_AGY_MCP_SESSION") or os.environ.get("CLAUDE_CODE_SESSION_ID", "")
 ACTIVE = ("starting", "running")
 PAGE_SIZE = 25
+HINTS = {
+    "agy_unavailable": "Check AGY_BIN or put the signed-in agy executable on PATH.",
+    "agy_start_failed": "Check that agy is signed in and supports stream-json in this directory.",
+    "conversation_mismatch": "Stop and verify the original job and conversation IDs. Do not retry the prompt.",
+    "deadline_exceeded": "Review progress and any side effects before retrying with a longer job timeout.",
+    "parent_already_used": "List this agent's jobs and find the existing follow-up by parent_id.",
+    "permission_denied": "Check the requested action and the connected service's permissions.",
+    "step_failed": "Review the job's progress for unresolved command or browser errors before retrying.",
+    "worker_lost": "The worker stopped reporting. Verify side effects before repeating any action.",
+    "workspace_mismatch": "Continue from the same directory as the completed job.",
+}
 TOOLS = frozenset("""
     run_command command_status send_command_input wait wait_5_seconds call_mcp_tool
     find_by_name grep_search list_dir view_file write_to_file replace_file_content
@@ -187,7 +198,7 @@ def exchange(db, job, prompt, timeout, tmp):
         proc.stdin.close()
         result = None
         previous = {}
-        errors = {}
+        errors = []
         for line in events:
             event = json.loads(line)
             kind = event["event"]
@@ -203,19 +214,22 @@ def exchange(db, job, prompt, timeout, tmp):
                 continue
             step = safe_step(data)
             index = step["step_index"]
-            if previous.get(index) == step:
-                continue
-            previous[index] = step.copy()
-            # Only a matching step or identical tool call can clear a previous error.
             params = (data.get("tool_info") or {}).get("parameters")
             key = (data["tool_name"], params) if data.get("tool_name") and params else None
-            for failed, signature in list(errors.items()):
-                if (index is not None and index == failed) or (key and key == signature):
-                    step["retry_of"] = failed
+            if index is not None:
+                if previous.get(index) == (step, key):
+                    continue
+                previous[index] = (step.copy(), key)
+            # A missing index is not an identity. Distinct calls can have identical safe summaries.
+            for failed, signature in errors.copy():
+                same = key == signature if key and signature else index is not None and index == failed
+                if same:
+                    if failed is not None:
+                        step["retry_of"] = failed
                     if step["state"] == "DONE" or "error" in step:
-                        del errors[failed]
+                        errors.remove((failed, signature))
             if "error" in step:
-                errors[index] = key
+                errors.append((index, key))
             # Browser events can arrive concurrently. Assign the sequence atomically.
             db.execute("""INSERT INTO steps(job_id,seq,detail,issue)
                           SELECT ?,coalesce(max(seq),0)+1,?,? FROM steps WHERE job_id=?""",
@@ -227,13 +241,17 @@ def exchange(db, job, prompt, timeout, tmp):
                 break
             except subprocess.TimeoutExpired:
                 check_job(db, job)
+        # EOF can precede process exit. The final wait still counts against the deadline.
+        if time.time() >= job["deadline"]:
+            raise TimeoutError
         if result is None:
             raise JobError("missing_result")
         if result.get("denied_actions"):
             return "blocked", "permission_denied", None
         if code or result["status"] != "SUCCESS" or result.get("error"):
             raise JobError("agy_failed")
-        if errors:
+        if errors or db.execute("SELECT 1 FROM steps WHERE job_id=? AND issue='browser_error' LIMIT 1",
+                                (job["job_id"],)).fetchone():
             raise JobError("step_failed")
         response = result["response"]
         if not isinstance(response, str) or not response.strip():
@@ -462,6 +480,8 @@ def main():
             extra["idle_seconds"] = max(0, int(time.time()) - int(last["ts"])) if last else None
     if args.action == "result":
         extra["response"] = job["response"]
+        if job["error"] in HINTS:
+            extra["hint"] = HINTS[job["error"]]
     print(json.dumps({**summary(job), **extra}, ensure_ascii=False), flush=True)
     if submitting:
         worker(db, job, prompt, args.timeout)
@@ -474,5 +494,9 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except (JobError, OSError, sqlite3.Error, UnicodeError) as exc:
-        print(json.dumps({"error": str(exc) if isinstance(exc, JobError) else "local_error"}), file=sys.stderr)
+        code = str(exc) if isinstance(exc, JobError) else "local_error"
+        detail = {"error": code}
+        if code in HINTS:
+            detail["hint"] = HINTS[code]
+        print(json.dumps(detail), file=sys.stderr)
         sys.exit(2)

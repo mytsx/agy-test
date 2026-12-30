@@ -4,7 +4,6 @@ import asyncio
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 import uuid
 
@@ -95,16 +94,27 @@ async def call_tool(name, arguments):
         cmd.extend(["--", arguments["job_id"]])
     if "conversation_id" in arguments:
         cmd.append(arguments["conversation_id"])
-    # Keep other agents responsive during long waits.
+    # Long waits must not exhaust the executor needed by status and cancel calls.
     try:
-        proc = await asyncio.to_thread(
-            subprocess.run, cmd, env=env, input=arguments.get("prompt", ""), capture_output=True,
-            encoding="utf-8", timeout=3640 if arguments.get("until_done") else arguments.get("wait", 0) + 20,
-        )
-        data = json.loads(proc.stdout or proc.stderr)
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, env=env, stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        timeout = 3640 if arguments.get("until_done") else arguments.get("wait", 0) + 20
+        try:
+            stdout, stderr = await asyncio.wait_for(
+                proc.communicate(arguments.get("prompt", "").encode()), timeout)
+        finally:
+            # This process is the CLI caller. Submitted jobs have independent workers.
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.wait()
+        data = json.loads(stdout or stderr)
         if arguments.get("notify") and proc.returncode == 0:
             data["notify"] = True
-    except (OSError, ValueError, subprocess.TimeoutExpired):
+    except (OSError, ValueError):
         raise RuntimeError("agy_cli_unavailable") from None
     return types.CallToolResult(
         content=[types.TextContent(type="text", text=json.dumps(data, ensure_ascii=False))],
