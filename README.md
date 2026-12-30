@@ -10,6 +10,23 @@
 > [!WARNING]
 > `--dangerously-skip-permissions` is always on. Antigravity can run commands and edit shared files without approval. Use only trusted projects and prompts.
 
+## Features
+
+- ⚡ Run multiple tests in parallel.
+- 🔒 Keep each agent’s jobs and conversations separate.
+- 📡 Track live steps, last activity and idle time.
+- 🔔 Get [optional completion notifications](#completion-notifications).
+- ⏳ Wait for a final result with one call.
+- 🛑 Cancel a specific job without stopping other tests.
+- 📋 List active jobs and browse past results.
+- 🔄 Resume the right conversation with a follow-up.
+- 📊 Get structured `PASS`, `FAIL` or `BLOCKED` verdicts.
+- 🌐 [Test in Chromium](#optional-browser-tests) and capture masked PNG screenshots.
+- ⚙️ Define [custom workflows](#project-rules) for each project.
+- 🤖 Use Claude Code, Codex or any stdio MCP client.
+- 🔑 Reuse your Antigravity login without an API key.
+- 📦 [Install or update](#quick-start) with one command.
+
 ## Quick start
 
 You need Python 3.13 on a POSIX system and a signed-in `agy` CLI. The server uses your existing login.
