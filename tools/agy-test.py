@@ -18,7 +18,7 @@ import uuid
 ROOT = Path(__file__).resolve().parents[1]
 STORE = ROOT / ".agy-test"
 AGY = Path(os.environ.get("AGY_BIN") or shutil.which("agy") or Path.home() / ".local/bin/agy")
-SESSION = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+SESSION = os.environ.get("_AGY_MCP_SESSION") or os.environ.get("CLAUDE_CODE_SESSION_ID", "")
 ACTIVE = ("starting", "running")
 PAGE_SIZE = 25
 TOOLS = frozenset("""
@@ -281,7 +281,7 @@ def launch():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--agent", required=True, help="Stable agent name within a Claude session")
+    parser.add_argument("--agent", required=True, help="Stable agent name within a client session")
     parser.set_defaults(job_id=None, conversation_id=None, wait=0, after=0, until_done=False)
     sub = parser.add_subparsers(dest="action", required=True)
     for action in ("submit", "follow-up", "status", "progress", "result"):

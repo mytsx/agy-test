@@ -1,36 +1,53 @@
 # agy-test
 
-Run Antigravity CLI tests from Claude Code or a terminal. Each request gets a job ID. Follow a job live, wait for its final answer, or continue its exact conversation without picking up another agent's work.
+Run Antigravity CLI tests from Codex, Claude Code, other stdio MCP clients or a terminal. Each request gets a job ID. Follow a job live, wait for its final answer, or continue its exact conversation without picking up another agent's work.
 
 > [!WARNING]
 > Every submission and follow-up runs `agy --no-server --dangerously-skip-permissions`. Antigravity can run commands, modify files and use connected tools without asking for approval. Use only trusted prompts and projects in an environment you control. Job tracking does not sandbox commands or isolate shared files, accounts or services.
 
-## Start in Claude Code
+## Setup
 
-Use a POSIX system with Python 3.13, Claude Code and an authenticated Antigravity CLI that supports stream JSON and `--conversation`. The runner uses your existing CLI login. It looks for `AGY_BIN`, then `agy` on PATH, then `~/.local/bin/agy`.
+Use a POSIX system with Python 3.13 and an authenticated Antigravity CLI that supports stream JSON and `--conversation`. The runner uses your existing CLI login. It looks for `AGY_BIN`, then `agy` on PATH, then `~/.local/bin/agy`.
 
-Run these commands from the repository root. Keep the virtual environment active when starting Claude so the [MCP configuration](.mcp.json) finds the right `python3`.
+Run these commands from the repository root. Start your client from the same directory with the virtual environment active so it finds the right `python3`.
 
 ```sh
 python3.13 -m venv .venv
 . .venv/bin/activate
 python -m pip install -r requirements.txt
-claude
 ```
 
-Check that `agy` is connected in `/mcp`. Try the [skill](.claude/skills/agy-test/SKILL.md) with a small test.
+### Codex
+
+Launch `codex` in the repository root. Review the project before trusting it. Codex loads the [project MCP config](.codex/config.toml) in trusted projects. Check `/mcp` for `agy` and invoke the skill with `$agy-test`.
+
+```text
+$agy-test Compare expected 12 with actual 11. Show live steps, wait for the result and report PASS or FAIL.
+```
+
+The [Codex skill](.agents/skills/agy-test) links to the shared [skill instructions](.claude/skills/agy-test/SKILL.md). Preserve the symlink when copying, or copy the skill directory itself. See the [Codex MCP guide](https://developers.openai.com/codex/mcp/) and [skill locations](https://developers.openai.com/codex/skills/).
+
+### Claude Code
+
+Launch `claude` in the repository root. Review the [project MCP config](.mcp.json), check that `agy` is connected in `/mcp` and run the skill with `/agy-test`.
 
 ```text
 /agy-test Compare expected 12 with actual 11. Show live steps, wait for the result and report PASS or FAIL.
 ```
 
-The expected verdict is **FAIL**. A job marked `completed` means Antigravity returned an answer. Read the answer for the test verdict.
+Both examples should return **FAIL**. A job marked `completed` means Antigravity returned an answer. Read the answer for the test verdict.
+
+### Other MCP clients
+
+Add a stdio server named `agy`. Set its working directory to the repository root. Use the absolute path to `.venv/bin/python3` as the command and `["-I", "-B", "tools/agy-mcp.py"]` as the arguments. If the client supports JSON `mcpServers`, use [.mcp.json](.mcp.json) as a template. Set a tool timeout longer than the job timeout for blocking waits, or poll with `wait`. All five tools work without a skill.
 
 To use this in another project, copy the runner and server from `tools/`, the skill directory and optionally the browser helper, keeping their relative paths. Merge the `agy` entry into the project's existing MCP configuration and include the local exclusions from [this .gitignore](.gitignore). Install the Python dependency in that project's environment.
 
 ## Track parallel jobs
 
-Use a distinct, stable `agent` name per agent. MCP calls require the session ID supplied by Claude Code. Keep the session, agent and working directory consistent throughout a conversation.
+Use a distinct, stable `agent` name per agent. Keep the session, agent and working directory consistent throughout a conversation.
+
+Claude Code supplies its session ID. Other clients get a separate namespace per stdio connection, further scoped by the request's `threadId` or `sessionId` metadata when present. Keep that connection open for follow-ups. If a client shares one server across chats without sending either identifier, start a separate server per chat. These checks prevent accidental mix-ups between cooperating clients on the same machine.
 
 | MCP tool | What to do |
 | --- | --- |
@@ -44,7 +61,7 @@ Jobs default to a 300-second timeout. Set `timeout` from 1 to 3600 seconds when 
 
 ## Terminal
 
-The Python runner also works without Claude or the MCP package. Run it from the project root. Outside Claude, terminal calls share a local session, so use unique agent names.
+The standalone Python runner only needs the standard library and Antigravity. Run it from the project root. Outside Claude, terminal calls share a local session, so use unique agent names.
 
 ```sh
 printf '%s\n' 'Compare expected 12 with actual 11. Return PASS or FAIL.' |

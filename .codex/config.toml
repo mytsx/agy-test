@@ -1,0 +1,5 @@
+[mcp_servers.agy]
+command = "python3"
+args = ["-I", "-B", "tools/agy-mcp.py"]
+env_vars = ["AGY_BIN"]
+tool_timeout_sec = 3660

@@ -1,4 +1,4 @@
-"""Claude Code stdio server for Antigravity test jobs."""
+"""MCP stdio server for Antigravity test jobs."""
 
 import asyncio
 import json
@@ -6,16 +6,18 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import uuid
 
 from mcp import types
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 
 SERVER = Server("agy")
+CONNECTION = "stdio:" + uuid.uuid4().hex
 CLI = Path(__file__).resolve().with_name("agy-test.py")
 FIELDS = {
     "agent": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
-              "description": "Use a unique, stable agent name within the Claude session."},
+              "description": "Use a unique, stable agent name within the client session."},
     "prompt": {"type": "string", "minLength": 1, "description": "Test request for Antigravity."},
     "project_instructions": {"type": "boolean", "description": "Prepend agy-test.local.md. Follow-ups inherit the previous setting unless overridden."},
     "job_id": {"type": "string", "format": "uuid", "description": "Full job ID."},
@@ -49,12 +51,27 @@ async def list_tools():
     }) for name, (_, description, required, optional) in TOOLS.items()]
 
 
+def session_id():
+    if session := os.environ.get("CLAUDE_CODE_SESSION_ID"):
+        return session
+    if os.environ.get("CLAUDECODE"):
+        raise ValueError("missing_claude_session")
+    # A shared stdio server can handle multiple client threads concurrently.
+    meta = SERVER.request_context.meta
+    for field in ("threadId", "sessionId"):
+        value = getattr(meta, field, None)
+        if value is not None:
+            if not isinstance(value, str) or not value.strip() or len(value) > 256 or "\0" in value:
+                raise ValueError("invalid_client_session")
+            return f"{CONNECTION}:{field}:{value}"
+    return CONNECTION
+
+
 @SERVER.call_tool()
 async def call_tool(name, arguments):
     if name not in TOOLS:
         raise ValueError("unknown_tool")
-    if not os.environ.get("CLAUDE_CODE_SESSION_ID"):
-        raise ValueError("missing_claude_session")
+    env = dict(os.environ, _AGY_MCP_SESSION=session_id())
     action = TOOLS[name][0]
     cmd = [sys.executable, "-I", str(CLI), "--agent", arguments["agent"], action]
     for key in ("timeout", "wait", "after"):
@@ -71,7 +88,7 @@ async def call_tool(name, arguments):
     # Keep other agents responsive during long waits.
     try:
         proc = await asyncio.to_thread(
-            subprocess.run, cmd, input=arguments.get("prompt", ""), capture_output=True,
+            subprocess.run, cmd, env=env, input=arguments.get("prompt", ""), capture_output=True,
             encoding="utf-8", timeout=3640 if arguments.get("until_done") else arguments.get("wait", 0) + 20,
         )
         data = json.loads(proc.stdout or proc.stderr)

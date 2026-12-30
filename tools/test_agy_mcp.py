@@ -31,15 +31,15 @@ class AgyMcpTest(AgyFixture, unittest.IsolatedAsyncioTestCase):
     async def connect(self, session, case="ok"):
         params = StdioServerParameters(
             command=sys.executable, args=self.config["args"], cwd=self.root,
-            env={"HOME": str(self.root), "CLAUDE_CODE_SESSION_ID": session, "SCENARIO": case,
-                 "AGY_BIN": str(self.root / ".local/bin/agy")},
+            env={"HOME": str(self.root), "SCENARIO": case, "AGY_BIN": str(self.root / ".local/bin/agy"),
+                 **({"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": session} if session is not None else {})},
         )
         async with stdio_client(params) as streams, ClientSession(*streams) as client:
             await client.initialize()
             yield client
 
-    async def call(self, client, tool, *, error=False, **kwargs):
-        result = await client.call_tool(tool, {"agent": "shared", **kwargs})
+    async def call(self, client, tool, *, error=False, meta=None, **kwargs):
+        result = await client.call_tool(tool, {"agent": "shared", **kwargs}, meta=meta)
         self.assertEqual(result.isError, error, result.content)
         if result.structuredContent is None:
             self.assertTrue(error)
@@ -81,6 +81,21 @@ class AgyMcpTest(AgyFixture, unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((progress["job_id"], progress["conversation_id"]), (ident, ra["conversation_id"]))
                 self.assertEqual(progress["next_cursor"], 1)
                 self.assertNotIn("response", progress)
+
+    async def test_generic_connections_and_codex_threads(self):
+        async with self.connect(None) as a, self.connect(None) as b:
+            scopes = [None, {"threadId": "one"}, {"threadId": "two"}, {"sessionId": "one"}]
+            jobs = await asyncio.gather(*(self.call(a, "agy_submit", prompt=str(i), meta=scope)
+                                          for i, scope in enumerate(scopes)))
+            for i, (scope, job) in enumerate(zip(scopes, jobs)):
+                jid = job["job_id"]
+                for client, wrong in ((a, scopes[i-1]), (b, scope)):
+                    denied = await self.call(client, "agy_result", job_id=jid, meta=wrong, error=True)
+                    self.assertEqual(denied, {"error": "job_not_found"})
+                result = await self.call(a, "agy_result", job_id=jid, meta=scope, until_done=True)
+                self.assertEqual(result["response"], str(i))
+            bad = await self.call(a, "agy_submit", prompt="never", meta={"threadId": 42}, error=True)
+            self.assertIn("invalid_client_session", bad)
 
     async def test_live_progress(self):
         async with self.connect(self.session, "live") as client:

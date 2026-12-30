@@ -2,7 +2,12 @@
 .agy-test/
 agy-test.local.md
 .claude/settings.local.json
-.agents/
+.agents/*
+!.agents/skills/
+.agents/skills/*
+!.agents/skills/agy-test
+.codex/*
+!.codex/config.toml
 .env
 .env.*
 *.sqlite*
