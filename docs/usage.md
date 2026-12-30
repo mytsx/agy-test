@@ -1,0 +1,125 @@
+# agy-test usage guide
+
+[Quick start](../README.md#quick-start) · [Project rules](#custom-workflows) · [MCP tools](#mcp-tools) · [Terminal](#terminal) · [Browser tests](#browser-tests) · [Offline checks](#offline-checks)
+
+## Existing projects
+
+To set up an existing project, open it in your coding assistant and ask it to do the following.
+
+```text
+Review https://github.com/mytsx/agy-test and install its MCP server and skill
+in this project. Keep existing settings, use my signed-in agy CLI and verify
+that the five MCP tools are available.
+```
+
+For a manual installation, keep the same paths relative to the project root.
+
+1. Copy [the runner](../tools/agy-test.py) and [MCP server](../tools/agy-mcp.py) into `tools/`. Add the [browser helper](../tools/agy-browser.cjs) if you use Playwright.
+2. Install the [MCP dependency](../requirements.txt) in your virtual environment. Merge the local exclusions from [.gitignore](../.gitignore).
+3. Add the configuration and skill for your client. Merge only the `agy` server entry into an existing config. Start the client from the project root with the virtual environment active, or configure the absolute path to its Python interpreter.
+
+| Client | Server configuration | Skill |
+| --- | --- | --- |
+| Claude Code | [.mcp.json](../.mcp.json) | Copy the [skill folder](../.claude/skills/agy-test) to `.claude/skills/agy-test/`. Invoke `/agy-test`. |
+| Codex | [.codex/config.toml](../.codex/config.toml) | Copy the [same folder](../.claude/skills/agy-test) to `.agents/skills/agy-test/`. Invoke `$agy-test`. |
+| Other stdio clients | Run `python3 -I -B tools/agy-mcp.py` from the project root. | Call the five tools directly. |
+
+In this repository the Codex skill is a symlink to the Claude Code skill. When copying only the Codex integration, copy the actual folder. Review the project before trusting it. See the [Codex MCP guide](https://developers.openai.com/codex/mcp/) and [skill locations](https://developers.openai.com/codex/skills/).
+
+The runner looks for `AGY_BIN`, then `agy` on PATH, then `~/.local/bin/agy`. Use an authenticated CLI that supports stream JSON and `--conversation`. New jobs and follow-ups use `--no-server --dangerously-skip-permissions`. Only use this setup with trusted code and inputs.
+
+## Custom workflows
+
+Copy the [starter workflow](../examples/project-instructions.md) into `agy-test.local.md` at the project root. Adjust the local address, the action to take and the expected outcome. You can add more named sections to the same file.
+
+```text
+/agy-test Run empty-cart with project_instructions=true. Show live steps and wait for the result.
+```
+
+```text
+$agy-test Run empty-cart with project_instructions=true. Show live steps and wait for the result.
+```
+
+The workflow name is part of the prompt. The runner prepends the **whole file** when enabled. The runner requires a regular file and rejects symlinks. Follow-ups inherit the setting. Set `project_instructions=false` to stop sending the file on later turns. Earlier messages remain in the conversation.
+
+Keep credentials and personal data out of instructions and prompts. Git ignores the local file and `.agy-test/`. Progress contains selected labels and timestamps. The database at `.agy-test/jobs.sqlite3` stores final responses verbatim. Antigravity may also retain conversation history.
+
+## MCP tools
+
+Use a stable, unique `agent` name per agent in a session. Pass it on every call.
+
+| Tool | Inputs besides `agent` | Behavior |
+| --- | --- | --- |
+| `agy_submit` | `prompt` | Returns a new `job_id`. The `conversation_id` may arrive later. |
+| `agy_status` | `job_id` | Shows the last step, UTC timestamp, idle time and remaining time while running. |
+| `agy_progress` | `job_id`, `after=0`, `wait=20` | Returns up to 25 steps. Use `next_cursor` as the next `after` and drain pages while `has_more` is true. |
+| `agy_result` | `job_id`, `until_done=true` | Waits for a terminal state. Omit `wait` in this mode. |
+| `agy_follow_up` | `job_id`, `conversation_id`, `prompt` | Continues a completed job in the same directory. Each parent accepts one follow-up. Start the new job's cursor at zero. |
+
+**Timing.** Submit and follow-up accept `timeout` from 1 to 3600 seconds, default 300. An MCP `wait` of 0 to 60 seconds only limits polling. For a blocking wait, set the client's tool timeout longer than the job timeout. If the wait ends early, query the same job again. Check for side effects before retrying a write.
+
+**Parallel jobs.** Keep each job's IDs and cursor together. Claude Code supplies a session ID. Other clients get a separate namespace per stdio connection, further scoped by `threadId` or `sessionId` metadata when available. Keep the connection open. If your client shares a server between chats without either identifier, use a separate server per chat. Jobs share the host's filesystem and services.
+
+## Terminal
+
+The standalone runner uses Python's standard library and Antigravity. Run from the project root. Standalone calls share a local session, so choose distinct agent names.
+
+```sh
+printf '%s\n' 'Compare 12 with 11. Return PASS or FAIL.' |
+  python3 tools/agy-test.py --agent example submit --timeout 120
+
+# Set JOB_ID to the full job_id from the receipt.
+python3 tools/agy-test.py --agent example progress "$JOB_ID" --after 0 --wait 20
+python3 tools/agy-test.py --agent example result "$JOB_ID" --until-done
+
+# Set CONVERSATION_ID from the completed result.
+printf '%s\n' 'Now compare 12 with 12.' |
+  python3 tools/agy-test.py --agent example follow-up "$JOB_ID" "$CONVERSATION_ID"
+```
+
+To include the local workflow file, append `--project-instructions` to `submit` or `follow-up`. Use `--no-project-instructions` to opt out.
+
+```sh
+printf '%s\n' 'Run empty-cart and report the verdict.' |
+  python3 tools/agy-test.py --agent cart submit --project-instructions
+```
+
+For `result`, exit code `0` means the job returned an answer, `1` means failed, blocked or timed out, `2` indicates a local error and `3` means the job is still active. Read the answer for the actual test verdict.
+
+## Browser tests
+
+With Node.js 24 or later, install Playwright and Chromium for the optional [browser helper](../tools/agy-browser.cjs).
+
+```sh
+npm install --no-save --package-lock=false playwright
+npx playwright install chromium
+```
+
+`withBrowser` opens a fresh Chromium instance at 2880 × 1800 by default. This example chooses a smaller viewport, checks button visibility and availability and masks a sensitive element. Run it from the repository root.
+
+```js
+const { withBrowser, buttonState, capturePng } = require('./tools/agy-browser.cjs')
+
+withBrowser(async page => {
+  await page.setContent('<button>Save</button><span>Private</span>')
+  const save = await buttonState(page.getByRole('button', { name: 'Save' }))
+  if (!save.visible || !save.enabled) throw new Error('Save unavailable')
+  await capturePng(page, `example-${Date.now()}.png`, [page.locator('span')])
+}, { viewport: { width: 1440, height: 900 } })
+```
+
+Use locators or `page.evaluate` for DOM access. `capturePng` checks the PNG dimensions and refuses to overwrite existing files. Pass locators explicitly for anything you want masked.
+
+## Offline checks
+
+From the full repository, run the Python suite in the active virtual environment. It uses a fake Antigravity executable in temporary workspaces. The MCP dependency enables the stdio tests. Set `AGY_LONG_TEST=1` for concurrent waits longer than a minute.
+
+```sh
+python -B -m unittest discover -s tools -p 'test_agy*.py' -v
+```
+
+With the browser dependencies installed, run the Chromium tests against local HTML.
+
+```sh
+node --test tools/test_agy_browser.cjs
+```
