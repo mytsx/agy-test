@@ -1,0 +1,30 @@
+# Jobs, local prompts and user configuration
+.agy-test/
+agy-test.local.md
+.claude/settings.local.json
+.agents/
+.env
+.env.*
+*.sqlite*
+*.db
+*.log
+*.pem
+*.key
+
+# Browser state and test artifacts
+.playwright*/
+.auth/
+screenshots/
+test-results/
+playwright-report/
+*.png
+*.har
+*.webm
+
+# Development environments
+.venv/
+node_modules/
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.DS_Store

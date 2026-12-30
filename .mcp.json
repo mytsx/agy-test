@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "agy": {
+      "type": "stdio",
+      "command": "python3",
+      "args": ["-I", "-B", "tools/agy-mcp.py"]
+    }
+  }
+}
