@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import signal
 import sqlite3
@@ -35,6 +36,10 @@ class JobError(Exception):
     pass
 
 
+class Cancelled(Exception):
+    pass
+
+
 def database():
     db = sqlite3.connect(STORE / "jobs.sqlite3", timeout=10, isolation_level=None)
     db.row_factory = sqlite3.Row
@@ -45,7 +50,7 @@ def database():
 
 
 def lookup(db, agent, job_id):
-    row = db.execute("SELECT * FROM jobs WHERE job_id=? AND session=? AND agent=?",
+    row = db.execute("SELECT rowid, * FROM jobs WHERE job_id=? AND session=? AND agent=?",
                      (job_id, SESSION, agent)).fetchone()
     if not row:
         raise JobError("job_not_found")
@@ -112,6 +117,32 @@ def progress(db, job_id, after):
             "has_more": len(rows) > PAGE_SIZE}
 
 
+def check_job(db, job):
+    if time.time() >= job["deadline"]:
+        raise TimeoutError
+    row = db.execute("SELECT error FROM jobs WHERE job_id=?", (job["job_id"],)).fetchone()
+    if row["error"] == "cancel_requested":
+        raise Cancelled
+
+
+def lines(db, job, stream):
+    # Poll even before init and during a partial JSON line, when readline would block.
+    buf = bytearray()
+    while True:
+        check_job(db, job)
+        if not select.select([stream], [], [], 0.25)[0]:
+            continue
+        block = os.read(stream.fileno(), 65536)
+        if not block:
+            if buf:
+                yield buf
+            return
+        buf.extend(block)
+        while (end := buf.find(b"\n")) >= 0:
+            yield buf[:end]
+            del buf[:end + 1]
+
+
 def exchange(db, job, prompt, timeout, tmp):
     cmd = [AGY, "--no-server", "--dangerously-skip-permissions",
            "--log-file", tmp / "agy.log",
@@ -121,10 +152,12 @@ def exchange(db, job, prompt, timeout, tmp):
     if expected:
         cmd.extend(["--conversation", expected])
 
+    check_job(db, job)
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            env=dict(os.environ, AGY_TEST_JOB_ID=job["job_id"]))
+                            start_new_session=True, env=dict(os.environ, AGY_TEST_JOB_ID=job["job_id"]))
     try:
-        line = proc.stdout.readline()
+        events = lines(db, job, proc.stdout)
+        line = next(events, None)
         if not line:
             raise JobError("agy_start_failed")
         start = json.loads(line)
@@ -145,12 +178,17 @@ def exchange(db, job, prompt, timeout, tmp):
             raise JobError("conversation_in_use")
 
         message = {"event": "user", "message": {"content": prompt}}
-        proc.stdin.write(json.dumps(message).encode() + b"\n")
+        pending = memoryview(json.dumps(message).encode() + b"\n")
+        while pending:
+            check_job(db, job)
+            if select.select([], [proc.stdin], [], 0.25)[1]:
+                written = os.write(proc.stdin.fileno(), pending[:select.PIPE_BUF])
+                pending = pending[written:]
         proc.stdin.close()
         result = None
         previous = {}
         errors = {}
-        for line in proc.stdout:
+        for line in events:
             event = json.loads(line)
             kind = event["event"]
             if kind not in ("step_update", "result") or result is not None:
@@ -183,7 +221,12 @@ def exchange(db, job, prompt, timeout, tmp):
                           SELECT ?,coalesce(max(seq),0)+1,?,? FROM steps WHERE job_id=?""",
                        (job["job_id"], json.dumps(step), step.get("error"), job["job_id"]))
 
-        code = proc.wait()
+        while True:
+            try:
+                code = proc.wait(timeout=0.25)
+                break
+            except subprocess.TimeoutExpired:
+                check_job(db, job)
         if result is None:
             raise JobError("missing_result")
         if result.get("denied_actions"):
@@ -197,34 +240,38 @@ def exchange(db, job, prompt, timeout, tmp):
             raise JobError("empty_response")
         return "completed", None, response
     finally:
-        if proc.poll() is None:
-            proc.kill()
+        # Only the owning worker ever signals its private, unreaped AGY process group.
+        if proc.returncode is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+                time.sleep(0.25)
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                # macOS may report EPERM when only the exited group leader remains.
+                if proc.poll() is None:
+                    raise
             proc.wait()
-
-
-def expire(signum, frame):
-    raise TimeoutError
 
 
 def worker(db, job, prompt, timeout):
     with open(os.devnull, "r+b") as null:
         for fd in (0, 1, 2):
             os.dup2(null.fileno(), fd)
-    signal.signal(signal.SIGALRM, expire)
-    signal.alarm(timeout)
     try:
         with tempfile.TemporaryDirectory(dir=STORE) as tmp:
             outcome = exchange(db, job, prompt, timeout, Path(tmp))
     except TimeoutError:
         outcome = "timeout", "deadline_exceeded", None
+    except Cancelled:
+        outcome = "cancelled", None, None
     except JobError as exc:
         outcome = "failed", str(exc), None
     except (ValueError, KeyError, TypeError, AttributeError):
         outcome = "failed", "invalid_protocol_or_settings", None
     except (OSError, sqlite3.Error):
         outcome = "failed", "worker_error", None
-    finally:
-        signal.alarm(0)
     db.execute("UPDATE jobs SET status=?, error=?, response=? "
                "WHERE job_id=? AND status IN ('starting','running')",
                (*outcome, job["job_id"]))
@@ -254,6 +301,10 @@ def submit(db, args):
         if local.is_symlink() or not local.is_file():
             raise JobError("missing_project_instructions")
         prompt = local.read_text(encoding="utf-8") + "\n" + prompt
+    if args.report:
+        prompt += ("\nFinish your answer with one separate line, exactly VERDICT: PASS, "
+                   "VERDICT: FAIL, or VERDICT: BLOCKED. PASS requires verified success. "
+                   "Use FAIL for a confirmed mismatch, BLOCKED if you cannot verify.")
     job_id = str(uuid.uuid4())
     try:
         db.execute("""INSERT INTO jobs
@@ -278,20 +329,65 @@ def launch():
     return 0
 
 
+def verdict(job):
+    if job["status"] in ("blocked", "failed", "timeout"):
+        return "BLOCKED"
+    if job["status"] != "completed":
+        return None
+    text = (job["response"] or "").strip()
+    if text in ("PASS", "FAIL", "BLOCKED"):
+        return text
+    # Never infer a pass from completion, examples or conflicting markers.
+    labels = [line.strip() for line in text.splitlines()
+              if line.strip().startswith("VERDICT:") or line.strip() in ("PASS", "FAIL", "BLOCKED")]
+    if len(labels) == 1 and text.splitlines()[-1].strip() == labels[0]:
+        match = re.fullmatch(r"VERDICT: (PASS|FAIL|BLOCKED)", labels[0])
+        if match:
+            return match[1]
+    return None
+
+
+def summary(job):
+    fields = ("job_id", "agent", "parent_id", "conversation_id", "status", "error")
+    return {**{key: job[key] for key in fields}, "verdict": verdict(job)}
+
+
+def list_jobs(db, args):
+    before = None
+    if args.before:
+        before = lookup(db, args.agent, args.before)["rowid"]
+    # Expired workers must not fill an active-only page and hide older jobs.
+    db.execute("""UPDATE jobs SET status='failed', error='worker_lost'
+                  WHERE session=? AND agent=? AND status IN ('starting','running') AND deadline < ?""",
+               (SESSION, args.agent, time.time() - 10))
+    rows = db.execute("""SELECT * FROM jobs WHERE session=? AND agent=?
+                         AND (? IS NULL OR rowid < ?)
+                         AND (? = 0 OR status IN ('starting','running'))
+                         ORDER BY rowid DESC LIMIT ?""",
+                      (SESSION, args.agent, before, before, args.active_only, args.limit + 1)).fetchall()
+    jobs = [summary(row) for row in rows[:args.limit]]
+    return {"jobs": jobs, "next_before": jobs[-1]["job_id"] if len(rows) > args.limit else None}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--agent", required=True, help="Stable agent name within a client session")
     parser.set_defaults(job_id=None, conversation_id=None, wait=0, after=0, until_done=False)
     sub = parser.add_subparsers(dest="action", required=True)
-    for action in ("submit", "follow-up", "status", "progress", "result"):
+    for action in ("submit", "follow-up", "status", "progress", "result", "list", "cancel"):
         cmd = sub.add_parser(action)
-        if action != "submit":
+        if action == "list":
+            cmd.add_argument("--limit", type=int, default=20)
+            cmd.add_argument("--before")
+            cmd.add_argument("--active-only", action="store_true")
+        elif action != "submit":
             cmd.add_argument("job_id")
         if action == "follow-up":
             cmd.add_argument("conversation_id")
         if action in ("submit", "follow-up"):
             cmd.add_argument("--timeout", type=int, default=300)
+            cmd.add_argument("--report", action="store_true", help="Request a final PASS, FAIL or BLOCKED verdict")
             cmd.add_argument("--project-instructions", action=argparse.BooleanOptionalAction)
         if action in ("progress", "result"):
             cmd.add_argument("--wait", type=int, default=0)
@@ -315,9 +411,24 @@ def main():
     STORE.mkdir(exist_ok=True)
     if STORE.is_symlink() or STORE.stat().st_mode & 0o077 or (STORE / "jobs.sqlite3").is_symlink():
         raise JobError("unsafe_store")
+    if args.action == "list" and not 1 <= args.limit <= 100:
+        raise JobError("invalid_limit")
     if not submitting and not (STORE / "jobs.sqlite3").is_file():
+        if args.action == "list" and not args.before:
+            print(json.dumps({"jobs": [], "next_before": None}))
+            return 0
         raise JobError("job_not_found")
     db = database()
+    if args.action == "list":
+        print(json.dumps(list_jobs(db, args)))
+        return 0
+    if args.action == "cancel":
+        job = lookup(db, args.agent, args.job_id)
+        if job["status"] in ACTIVE:
+            db.execute("""UPDATE jobs SET error='cancel_requested'
+                          WHERE job_id=? AND session=? AND agent=? AND status IN ('starting','running')""",
+                       (args.job_id, SESSION, args.agent))
+            args.wait = 3
     extra = {}
     if submitting:
         db.executescript("""
@@ -349,10 +460,9 @@ def main():
         if job["status"] in ACTIVE:
             extra["remaining_seconds"] = max(0, int(job["deadline"] - time.time()))
             extra["idle_seconds"] = max(0, int(time.time()) - int(last["ts"])) if last else None
-    fields = ["job_id", "agent", "parent_id", "conversation_id", "status", "error"]
     if args.action == "result":
-        fields.append("response")
-    print(json.dumps({**{key: job[key] for key in fields}, **extra}, ensure_ascii=False), flush=True)
+        extra["response"] = job["response"]
+    print(json.dumps({**summary(job), **extra}, ensure_ascii=False), flush=True)
     if submitting:
         worker(db, job, prompt, args.timeout)
     if args.action == "result" and job["status"] != "completed":

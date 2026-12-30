@@ -3,65 +3,78 @@
   <img width="100%" src="docs/agy-test.svg" alt="agy-test runs two Antigravity CLI tests in parallel. Claude Code gets PASS for the cart total. Codex gets FAIL because the empty cart still has one item.">
 </picture>
 
-**agy-test** is an MCP server for parallel testing with Antigravity CLI. Use **Claude Code**, **Codex** or any stdio MCP client to watch live steps, wait for results and continue each agent’s own conversation.
+**Run tests in parallel from Claude Code or Codex.** With the **agy-test** MCP server, each agent can watch its own Antigravity CLI jobs, get a verdict and resume the right conversation. Other stdio MCP clients work too.
 
-[Quick start](#quick-start) · [Existing projects](#existing-projects) · [MCP tools](#track-parallel-jobs) · [Project rules](#project-rules) · [Terminal](#terminal) · [Playwright](#optional-browser-tests) · [Usage guide](docs/usage.md)
+[Quick start](#quick-start) · [Existing projects](#existing-projects) · [MCP tools](#track-parallel-jobs) · [Notifications](#completion-notifications) · [Project rules](#project-rules) · [Terminal](#terminal) · [Playwright](#optional-browser-tests) · [Usage guide](docs/usage.md)
 
 > [!WARNING]
 > `--dangerously-skip-permissions` is always on. Antigravity can run commands and edit shared files without approval. Use only trusted projects and prompts.
 
 ## Quick start
 
-Use Python 3.13 on a POSIX system with `agy` installed and signed in.
+You need Python 3.13 on a POSIX system and a signed-in `agy` CLI. The server uses your existing login.
 
 ```sh
 git clone https://github.com/mytsx/agy-test.git
 cd agy-test
-python3.13 -m venv .venv
-. .venv/bin/activate
-python -m pip install -r requirements.txt
 ```
 
-Keep the virtual environment active when you launch your client. Both bundled MCP configurations use `python3` from your shell.
+**Install in your project** from the reviewed clone. Replace the path with your project root. Choose `claude`, `codex` or `both`.
+
+```sh
+python3.13 tools/agy-install.py /path/to/project --client both
+```
+
+<details>
+<summary>Try it in the clone first</summary>
+
+```sh
+python3.13 tools/agy-install.py . --client both
+. .agy-test/venv/bin/activate
+```
+
+Keep the environment active when launching your client in this clone. The bundled configs use `python3` from your shell. External projects use their own installed interpreter directly.
+
+</details>
+
+Start a new client in your project root. Review the project and server before trusting them. Check that `agy` is connected in `/mcp`.
 
 ### Claude Code
 
-Launch `claude` in the repository root. Review the [project MCP config](.mcp.json), check that `agy` is connected in `/mcp` and run the skill with `/agy-test`. This check should **PASS**.
+Run the skill with `/agy-test`. The expected verdict is **PASS**.
 
 ```text
-/agy-test Check that 12 equals 12. Show live steps, wait for the result and report PASS or FAIL.
+/agy-test Check that 12 equals 12. Show live steps, wait for the result and report the verdict.
 ```
 
 ### Codex
 
-Launch `codex` in the repository root. Review the project before trusting it. Codex loads the [project MCP config](.codex/config.toml) in trusted projects. Check `/mcp` for `agy` and invoke the skill with `$agy-test`. This check should **FAIL** on purpose.
+Use `$agy-test` in a trusted project. This should also **PASS**.
 
 ```text
-$agy-test Check that 12 equals 11. Show live steps, wait for the result and report PASS or FAIL.
+$agy-test Check that 6 + 6 equals 12. Show live steps, wait for the result and report the verdict.
 ```
 
-The [Codex skill](.agents/skills/agy-test) links to the shared [skill instructions](.claude/skills/agy-test/SKILL.md). Preserve the symlink when copying, or copy the skill directory itself. See the [Codex MCP guide](https://developers.openai.com/codex/mcp/) and [skill locations](https://developers.openai.com/codex/skills/).
-
-Try both prompts in separate sessions at the same time. Each agent should report its own job ID, conversation ID and verdict.
+Try both prompts at the same time. Each agent should report a different job ID and conversation ID.
 
 > [!TIP]
-> A job marked `completed` means Antigravity returned an answer. Read the answer for the test verdict. Both examples can complete even though only one passes.
+> **Try a deliberate failure.** Ask one agent to continue its conversation and check whether 12 equals 11. Expect a new job ID, the same conversation ID and `status=completed` with `verdict=FAIL`. The other test stays unchanged.
 
 ### Other MCP clients
 
-Add a stdio server named `agy`. Set its working directory to the repository root. Use the absolute path to `.venv/bin/python3` as the command and `["-I", "-B", "tools/agy-mcp.py"]` as the arguments. If the client supports JSON `mcpServers`, use [.mcp.json](.mcp.json) as a template. Set a tool timeout longer than the job timeout for blocking waits, or poll with `wait`. All five tools work without a skill.
+Add a stdio server named `agy` with the project root as its working directory. Use the absolute path to `.agy-test/venv/bin/python3` as the command and `["-I", "-B", "tools/agy-mcp.py"]` as the arguments. See the [JSON template](.mcp.json) and [manual setup](docs/usage.md#manual-setup). All MCP tools work without a skill.
 
 ## Existing projects
 
-Open the target project in your assistant and give it this prompt.
+You can also give your coding assistant this prompt.
 
 ```text
 Review https://github.com/mytsx/agy-test and install its MCP server and skill
-in this project. Preserve existing settings, use my signed-in agy CLI and
-verify that all five MCP tools are available.
+in this project for my client. Preserve existing settings, use my signed-in
+agy CLI and verify the connection with a passing test.
 ```
 
-To install manually, copy the [runner](tools/agy-test.py) and [server](tools/agy-mcp.py) into `tools/`. Install the [Python dependency](requirements.txt), copy the [skill](.claude/skills/agy-test/SKILL.md) into your client's skills directory and merge just the `agy` server entry. Include the local exclusions from [.gitignore](.gitignore). See [per-client setup](docs/usage.md#existing-projects) for exact paths.
+**To update**, pull the latest changes in your agy-test clone, review them and rerun the same install command. The [installer](tools/agy-install.py) preserves other MCP entries and stops on conflicting local edits. It leaves global settings and hooks alone. See [installation details](docs/usage.md#existing-projects).
 
 The runner looks for `AGY_BIN`, then `agy` on PATH, then `~/.local/bin/agy`. Your CLI must support stream JSON and `--conversation`.
 
@@ -73,11 +86,15 @@ Claude Code supplies its session ID. Other clients get a separate namespace per 
 
 | MCP tool | What to do |
 | --- | --- |
-| `agy_submit` | Send `agent` and `prompt` once. Save `job_id`. The `conversation_id` may arrive later. |
+| `agy_submit` | Send `agent` and `prompt` once. Set `report=true` for a verdict. Save `job_id`. The `conversation_id` may arrive later. |
 | `agy_status` | Pass `agent` and `job_id` to check the last step, UTC timestamp, idle time and remaining time. |
 | `agy_progress` | Pass `agent`, `job_id`, `after=0` and `wait=20`. Keep a separate `next_cursor` per job and use it as the next `after`. Drain pages of up to 25 events while `has_more` is true. |
 | `agy_result` | Pass `agent`, `job_id` and `until_done=true` to wait for a terminal state. Omit `wait` in this mode. |
 | `agy_follow_up` | Send `agent`, the last completed job's `job_id` and `conversation_id`, and a new `prompt`. Each parent accepts one follow-up. Track the new job ID from cursor zero. |
+| `agy_list` | List this agent’s jobs newest first. Use `active_only=true` to find tests still running. |
+| `agy_cancel` | Pass `agent` and the full `job_id` to stop a test. Check for `cancelled`. Previous actions cannot be undone. |
+
+Set `report=true` on each submit or follow-up for a **PASS**, **FAIL** or **BLOCKED** verdict. A null verdict means no clear verdict is available. See [how to interpret results](docs/usage.md#verdicts-and-cancellation).
 
 Jobs default to a 300-second timeout. Set `timeout` from 1 to 3600 seconds when submitting or continuing. A bounded MCP `wait` of 0 to 60 seconds only controls polling. If a client stops waiting, query the same job again. Check for side effects before retrying any failed write.
 
@@ -88,6 +105,16 @@ Jobs default to a 300-second timeout. Set `timeout` from 1 to 3600 seconds when 
 - **Continue the conversation.** Use the latest completed job's IDs in the same session and directory. Check that the new job's `parent_id` matches the previous `job_id` and that its `conversation_id` stayed the same.
 
 Parallel jobs can still share files and services. Use separate test accounts, fixtures and output paths when those resources could collide.
+
+## Completion notifications
+
+With the [optional hook](docs/usage.md#completion-notifications) configured, you can move on to another task while a test runs.
+
+```text
+/agy-test Check that the cart is empty. Run in the background with notify=true and report the verdict when ready.
+```
+
+Claude Code can wake an open, idle session. Codex receives the reminder in an active turn or at the next interaction. Use `until_done=true` to wait in either client without a hook.
 
 ## Project rules
 
@@ -110,7 +137,7 @@ The standalone Python runner only needs the standard library and Antigravity. Ru
 
 ```sh
 printf '%s\n' 'Compare expected 12 with actual 11. Return PASS or FAIL.' |
-  python3 tools/agy-test.py --agent example submit --timeout 120
+  python3 tools/agy-test.py --agent example submit --report --timeout 120
 
 # Set JOB_ID to the full job_id from the receipt.
 python3 tools/agy-test.py --agent example progress "$JOB_ID" --after 0 --wait 20
@@ -118,7 +145,7 @@ python3 tools/agy-test.py --agent example result "$JOB_ID" --until-done
 
 # Set CONVERSATION_ID from the completed result.
 printf '%s\n' 'Now compare expected 12 with actual 12.' |
-  python3 tools/agy-test.py --agent example follow-up "$JOB_ID" "$CONVERSATION_ID"
+  python3 tools/agy-test.py --agent example follow-up "$JOB_ID" "$CONVERSATION_ID" --report
 ```
 
 To run a named workflow with your project rules, pass `--project-instructions`.
@@ -173,3 +200,7 @@ With the browser dependencies installed, run the Chromium tests against local HT
 ```sh
 node --test tools/test_agy_browser.cjs
 ```
+
+## Help
+
+[Open an issue](https://github.com/mytsx/agy-test/issues) with your client, OS, Python and `agy` versions, a minimal example and the sanitized error code. Keep private prompts, transcripts, job databases and credentials out of issues.

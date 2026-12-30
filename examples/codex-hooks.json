@@ -1,0 +1,17 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "^mcp__agy__agy_(submit|follow_up)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I -B tools/agy-notify.py codex",
+            "async": true,
+            "timeout": 3660
+          }
+        ]
+      }
+    ]
+  }
+}

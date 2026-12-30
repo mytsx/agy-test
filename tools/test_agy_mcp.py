@@ -50,7 +50,7 @@ class AgyMcpTest(AgyFixture, unittest.IsolatedAsyncioTestCase):
     async def test_two_sessions(self):
         async with self.connect(self.session, "slow") as a, self.connect(str(uuid.uuid4())) as b:
             self.assertEqual({t.name for t in (await a.list_tools()).tools},
-                             {"agy_submit", "agy_status", "agy_progress", "agy_result", "agy_follow_up"})
+                             {"agy_list", "agy_cancel", "agy_submit", "agy_status", "agy_progress", "agy_result", "agy_follow_up"})
             first, second = await asyncio.gather(
                 self.call(a, "agy_submit", prompt="A", timeout=10),
                 self.call(b, "agy_submit", prompt="B"))
@@ -161,6 +161,35 @@ class AgyMcpTest(AgyFixture, unittest.IsolatedAsyncioTestCase):
             self.assertFalse(clean["project_instructions"])
             plain = await self.call(client, "agy_result", job_id=clean["job_id"], until_done=True)
             self.assertEqual(plain["response"], "plain")
+
+    async def test_cancel_list_and_report(self):
+        async with self.connect(self.session, "hang") as a, self.connect("other") as b:
+            job = await self.call(a, "agy_submit", prompt="private", notify=True)
+            self.assertTrue(job["notify"])
+            jid = job["job_id"]
+            self.assertEqual((await self.call(b, "agy_list"))["jobs"], [])
+            await self.call(b, "agy_cancel", job_id=jid, error=True)
+            active = await self.call(a, "agy_list", active_only=True, limit=1)
+            self.assertEqual(active["jobs"][0]["job_id"], jid)
+            self.assertNotIn("private", str(active))
+            wait = asyncio.create_task(self.call(a, "agy_result", job_id=jid, until_done=True, error=True))
+            other = await self.call(b, "agy_submit", prompt="PASS")
+            cancel = await self.call(a, "agy_cancel", job_id=jid)
+            self.assertEqual(cancel["status"], "cancelled")
+            self.assertEqual((await wait)["status"], "cancelled")
+            result = await self.call(b, "agy_result", job_id=other["job_id"], until_done=True)
+            self.assertEqual(result["verdict"], "PASS")
+            child = await self.call(b, "agy_follow_up", job_id=other["job_id"], notify=True,
+                                    conversation_id=result["conversation_id"], prompt="next", report=True)
+            self.assertTrue(child["notify"])
+            result = await self.call(b, "agy_result", job_id=child["job_id"], until_done=True)
+            self.assertIn("VERDICT: PASS", result["response"])
+            self.assertIsNone(result["verdict"])
+            page = await self.call(b, "agy_list", limit=1)
+            older = await self.call(b, "agy_list", before=page["next_before"])
+            self.assertEqual(older["jobs"][0]["job_id"], other["job_id"])
+            await self.call(b, "agy_list", limit=101, error=True)
+            await self.call(b, "agy_list", before="--help", error=True)
 
     async def test_validation_and_permissions(self):
         async with self.connect("") as client:

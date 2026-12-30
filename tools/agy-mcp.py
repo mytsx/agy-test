@@ -18,6 +18,11 @@ CLI = Path(__file__).resolve().with_name("agy-test.py")
 FIELDS = {
     "agent": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
               "description": "Use a unique, stable agent name within the client session."},
+    "report": {"type": "boolean", "description": "Request a final PASS, FAIL or BLOCKED test verdict."},
+    "notify": {"type": "boolean", "description": "Request a completion reminder. Requires a configured PostToolUse hook."},
+    "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+    "before": {"type": "string", "format": "uuid", "description": "Previous next_before for older jobs."},
+    "active_only": {"type": "boolean", "description": "Only show starting and running jobs."},
     "prompt": {"type": "string", "minLength": 1, "description": "Test request for Antigravity."},
     "project_instructions": {"type": "boolean", "description": "Prepend agy-test.local.md. Follow-ups inherit the previous setting unless overridden."},
     "job_id": {"type": "string", "format": "uuid", "description": "Full job ID."},
@@ -31,7 +36,11 @@ FIELDS = {
 }
 TOOLS = {
     "agy_submit": ("submit", "Start an Antigravity job with tool permissions auto-approved. Track its job_id.",
-                   ["agent", "prompt"], ["timeout", "project_instructions"]),
+                   ["agent", "prompt"], ["timeout", "project_instructions", "report", "notify"]),
+    "agy_list": ("list", "List this agent's jobs in the current session, newest first. No prompts or responses.",
+                 ["agent"], ["active_only", "limit", "before"]),
+    "agy_cancel": ("cancel", "Request cancellation of this agent's job. Does not undo prior actions.",
+                   ["agent", "job_id"], []),
     "agy_status": ("status", "Get status, last step, activity time and conversation ID.",
                    ["agent", "job_id"], []),
     "agy_progress": ("progress", "Read up to 25 new steps. Pass next_cursor as after for the next page.",
@@ -39,7 +48,7 @@ TOOLS = {
     "agy_result": ("result", "Get the result. A completed job may report a failed test.",
                    ["agent", "job_id"], ["wait", "until_done"]),
     "agy_follow_up": ("follow-up", "Continue the same conversation with tool permissions auto-approved. Track the new job_id.",
-                      ["agent", "job_id", "conversation_id", "prompt"], ["timeout", "project_instructions"]),
+                      ["agent", "job_id", "conversation_id", "prompt"], ["timeout", "project_instructions", "report", "notify"]),
 }
 
 
@@ -74,11 +83,12 @@ async def call_tool(name, arguments):
     env = dict(os.environ, _AGY_MCP_SESSION=session_id())
     action = TOOLS[name][0]
     cmd = [sys.executable, "-I", str(CLI), "--agent", arguments["agent"], action]
-    for key in ("timeout", "wait", "after"):
+    for key in ("timeout", "wait", "after", "limit", "before"):
         if key in arguments:
-            cmd.extend(["--" + key, str(arguments[key])])
-    if arguments.get("until_done"):
-        cmd.append("--until-done")
+            cmd.append(f"--{key}={arguments[key]}")
+    for key in ("until_done", "report", "active_only"):
+        if arguments.get(key):
+            cmd.append("--" + key.replace("_", "-"))
     if "project_instructions" in arguments:
         cmd.append("--project-instructions" if arguments["project_instructions"] else "--no-project-instructions")
     if "job_id" in arguments:
@@ -92,6 +102,8 @@ async def call_tool(name, arguments):
             encoding="utf-8", timeout=3640 if arguments.get("until_done") else arguments.get("wait", 0) + 20,
         )
         data = json.loads(proc.stdout or proc.stderr)
+        if arguments.get("notify") and proc.returncode == 0:
+            data["notify"] = True
     except (OSError, ValueError, subprocess.TimeoutExpired):
         raise RuntimeError("agy_cli_unavailable") from None
     return types.CallToolResult(

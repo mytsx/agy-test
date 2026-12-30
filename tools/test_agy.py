@@ -38,6 +38,11 @@ with open('received', 'a') as log:
     print(cid, file=log)
 if case == 'slow':
     time.sleep(0.7)
+if case == 'partial':
+    import subprocess
+    subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(2); open("leak", "w").close()'])
+    print('{"partial":', end='', flush=True)
+    time.sleep(10)
 if case == 'long_wait':
     time.sleep(64)
 if case == 'broken':
@@ -200,6 +205,58 @@ class AgyTest(AgyFixture, unittest.TestCase):
         self.assertIn(self.call("result", job["job_id"], codes=(3,))["status"], ("starting", "running"))
         self.assertNotIn("response", self.call("status", job["job_id"]))
         self.assertEqual(self.result(job)["response"], "case")
+
+    def test_cancel_partial_line_and_descendants(self):
+        import time
+        self.assertEqual(self.call("list"), {"jobs": [], "next_before": None})
+        job = self.call("submit", case="partial", prompt="PRIVATE")
+        jid = job["job_id"]
+        for _ in range(20):
+            if (self.root / "received").exists():
+                break
+            time.sleep(.1)
+        self.assertTrue((self.root / "received").exists())
+        for kw in (dict(session="other"), dict(agent="other")):
+            self.assertEqual(self.call("cancel", jid, codes=(2,), **kw)["error"], "job_not_found")
+            self.assertEqual(self.call("list", **kw)["jobs"], [])
+        self.assertEqual(self.call("list", "--active-only")["jobs"][0]["job_id"], jid)
+        self.assertEqual(self.call("cancel", jid)["status"], "cancelled")
+        self.assertEqual(self.call("cancel", jid)["status"], "cancelled")
+        self.assertIsNone(self.result(job, (1,))["verdict"])
+        self.assertEqual(self.call("list", "--active-only")["jobs"], [])
+        time.sleep(2.1)
+        self.assertFalse((self.root / "leak").exists())
+
+    def test_verdict_and_history(self):
+        for response, expected in [("PASS", "PASS"), ("ok\nVERDICT: PASS", "PASS"),
+                                   ("PRIVATE\nVERDICT: FAIL", "FAIL"), ("VERDICT: BLOCKED", "BLOCKED"),
+                                   ("FAIL\nVERDICT: PASS", None), ("PASS or FAIL", None), ("VERDICT: FAIL\nVERDICT: PASS", None),
+                                   ("VERDICT: PASS\nDo not accept VERDICT: PASS", None),
+                                   ("VERDICT: PASS\nnot done", None), ("completed", None)]:
+            result = self.result(self.call("submit", prompt=response))
+            self.assertEqual(result["verdict"], expected)
+            self.assertEqual(self.call("cancel", result["job_id"])["status"], "completed")
+        first = self.call("list", "--limit", "3")
+        self.assertNotIn("response", str(first))
+        self.assertNotIn("PRIVATE", str(first))
+        second = self.call("list", "--before", first["next_before"])
+        self.assertEqual(len({j["job_id"] for j in first["jobs"] + second["jobs"]}), 10)
+        self.assertIsNone(second["next_before"])
+        self.call("list", "--limit", "0", codes=(2,))
+        self.call("list", "--before", first["next_before"], session="other", codes=(2,))
+        blocked = self.result(self.call("submit", case="denied", prompt="PASS"), (1,))
+        self.assertEqual(blocked["verdict"], "BLOCKED")
+
+    def test_active_page_ignores_expired_workers(self):
+        older = self.result(self.call("submit", prompt="older"))
+        newer = self.result(self.call("submit", prompt="newer"))
+        with closing(sqlite3.connect(self.root / ".agy-test/jobs.sqlite3")) as db, db:
+            db.execute("UPDATE jobs SET status='running', response=NULL")
+            db.execute("UPDATE jobs SET deadline=0 WHERE job_id=?", (newer["job_id"],))
+        page = self.call("list", "--active-only", "--limit", "1")
+        self.assertEqual([j["job_id"] for j in page["jobs"]], [older["job_id"]])
+        self.assertIsNone(page["next_before"])
+        self.assertEqual(self.call("list")["jobs"][0]["error"], "worker_lost")
 
     def test_abandoned_job(self):
         job = self.result(self.call("submit", prompt="fixture"))

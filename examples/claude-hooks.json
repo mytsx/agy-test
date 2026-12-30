@@ -1,0 +1,17 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "^mcp__agy__agy_(submit|follow_up)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I -B \"${CLAUDE_PROJECT_DIR}/tools/agy-notify.py\" claude",
+            "asyncRewake": true,
+            "timeout": 3660
+          }
+        ]
+      }
+    ]
+  }
+}
